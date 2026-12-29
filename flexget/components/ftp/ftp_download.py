@@ -1,3 +1,4 @@
+import contextlib
 import ftplib
 import os
 import time
@@ -68,9 +69,12 @@ class OutputFtp:
         return ftp
 
     def check_connection(self, ftp, config, ftp_url, current_path: PurePosixPath):
+        if ftp.sock is None:
+            return self.ftp_connect(config, ftp_url, current_path)
         try:
             ftp.voidcmd('NOOP')
-        except (OSError, ftplib.Error):
+        except ftplib.all_errors:
+            ftp.close()
             ftp = self.ftp_connect(config, ftp_url, current_path)
         return ftp
 
@@ -107,23 +111,23 @@ class OutputFtp:
                 # Directory
                 ftp = self.check_connection(ftp, config, ftp_url, current_path)
                 ftp.cwd(file_name)
-                self.ftp_walk(
-                    ftp, to_path / file_name, config, ftp_url, PurePosixPath(ftp_url.path)
+                ftp = self.ftp_walk(
+                    ftp, to_path / file_name, config, ftp_url, PurePosixPath(ftp_url.path), entry
                 )
                 ftp = self.check_connection(ftp, config, ftp_url, current_path)
                 ftp.cwd('..')
-                if config['delete_origin']:
+                if config['delete_origin'] and not entry.failed:
                     ftp.rmd(file_name)
             except ftplib.error_perm:
                 # File
-                self.ftp_down(ftp, file_name, to_path, config, ftp_url, current_path)
+                ftp = self.ftp_down(ftp, file_name, to_path, config, ftp_url, current_path, entry)
 
             ftp.close()
 
     def on_task_output(self, task, config):
         """Count this as an output plugin."""
 
-    def ftp_walk(self, ftp, tmp_path: Path, config, ftp_url, current_path: PurePosixPath):
+    def ftp_walk(self, ftp, tmp_path: Path, config, ftp_url, current_path: PurePosixPath, entry):
         logger.debug('DIR->{}', ftp.pwd())
         logger.debug('FTP tmp_path : {}', tmp_path)
         try:
@@ -154,19 +158,26 @@ class OutputFtp:
                     config,
                     ftp_url,
                     current_path / os.path.basename(file_name),
+                    entry,
                 )
                 ftp = self.check_connection(ftp, config, ftp_url, current_path)
                 ftp.cwd('..')
-                if config['delete_origin']:
+                if config['delete_origin'] and not entry.failed:
                     ftp.rmd(os.path.basename(file_name))
             except ftplib.error_perm:
                 ftp = self.ftp_down(
-                    ftp, os.path.basename(file_name), tmp_path, config, ftp_url, current_path
+                    ftp,
+                    os.path.basename(file_name),
+                    tmp_path,
+                    config,
+                    ftp_url,
+                    current_path,
+                    entry,
                 )
         return self.check_connection(ftp, config, ftp_url, current_path)
 
     def ftp_down(
-        self, ftp, file_name, tmp_path: Path, config, ftp_url, current_path: PurePosixPath
+        self, ftp, file_name, tmp_path: Path, config, ftp_url, current_path: PurePosixPath, entry
     ):
         logger.debug('Downloading {} into {}', file_name, tmp_path)
 
@@ -179,20 +190,29 @@ class OutputFtp:
             ftp.sendcmd('TYPE I')
             file_size = ftp.size(file_name)
         except Exception:
-            file_size = 1
+            # Not every server knows the size. Then a transfer that ends without an error counts as complete.
+            file_size = None
 
         max_attempts = 5
         size_at_last_err = 0
+        transfer_ended = False
         logger.info('Starting download of {} into {}', file_name, tmp_path)
-        while file_size > local_file.tell():
+        while not transfer_ended and (file_size is None or local_file.tell() < file_size):
             try:
-                if local_file.tell() != 0:
-                    ftp = self.check_connection(ftp, config, ftp_url, current_path)
-                    ftp.retrbinary(f'RETR {file_name}', local_file.write, local_file.tell())
-                else:
-                    ftp = self.check_connection(ftp, config, ftp_url, current_path)
-                    ftp.retrbinary(f'RETR {file_name}', local_file.write)
+                ftp = self.check_connection(ftp, config, ftp_url, current_path)
+                ftp.retrbinary(
+                    f'RETR {file_name}', local_file.write, rest=local_file.tell() or None
+                )
+                # If the disk is full, this has to fail here and not when the file is closed.
+                local_file.flush()
+                transfer_ended = True
             except Exception as error:
+                # The server may still send a reply to the failed transfer, so don't reuse the connection.
+                ftp.close()
+                # Resume from what is on the disk. A failed write can leave the buffer in an unknown state.
+                with contextlib.suppress(OSError):
+                    local_file.close()
+                local_file = (tmp_path / file_name).open('a+b')
                 if max_attempts != 0:
                     if size_at_last_err == local_file.tell():
                         # Nothing new was downloaded so the error is most likely connected to the resume functionality.
@@ -203,15 +223,22 @@ class OutputFtp:
                         max_attempts -= 1
 
                     size_at_last_err = local_file.tell()
-                    logger.debug('Retrying download after error {}', error.args[0])
+                    logger.debug('Retrying download after error {!r}', error)
                     # Short timeout before retry.
                     time.sleep(1)
                 else:
                     logger.error('Too many errors downloading {}. Aborting.', file_name)
                     break
 
+        local_size = local_file.tell()
         local_file.close()
-        if config['delete_origin']:
+        complete = transfer_ended if file_size is None else local_size == file_size
+        if not complete:
+            entry.fail(
+                f'Download of {file_name} is incomplete or does not match the origin: '
+                f'{local_size} of {"unknown" if file_size is None else file_size} bytes'
+            )
+        elif config['delete_origin']:
             ftp = self.check_connection(ftp, config, ftp_url, current_path)
             ftp.delete(file_name)
 
